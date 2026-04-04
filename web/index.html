@@ -1,0 +1,380 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <!--
+    If you are serving your web app in a path other than the root, change the
+    href value below to reflect the base path you are serving from.
+
+    The path provided below has to start and end with a slash "/" in order for
+    it to work correctly.
+
+    For more details:
+    * https://developer.mozilla.org/en-US/docs/Web/HTML/Element/base
+
+    This is a placeholder for base href that will be replaced by the value of
+    the `--base-href` argument provided to `flutter build`.
+  -->
+  <base href="$FLUTTER_BASE_HREF">
+
+  <meta charset="UTF-8">
+  <meta content="IE=Edge" http-equiv="X-UA-Compatible">
+  <meta name="description" content="A new Flutter project.">
+
+  <!-- iOS meta tags & icons -->
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black">
+  <meta name="apple-mobile-web-app-title" content="nyota_quest">
+  <link rel="apple-touch-icon" href="icons/Icon-192.png">
+
+  <!-- Favicon -->
+  <link rel="icon" type="image/png" href="favicon.png"/>
+
+  <title>NYOTA Quest</title>
+  <link rel="manifest" href="manifest.json">
+
+  <!-- Mapbox GL JS -->
+  <script src='https://api.mapbox.com/mapbox-gl-js/v3.3.0/mapbox-gl.js'></script>
+  <link href='https://api.mapbox.com/mapbox-gl-js/v3.3.0/mapbox-gl.css' rel='stylesheet' />
+
+  <script>
+    var nyotaMap = null;
+
+    function initNyotaMap(containerId, accessToken, style, lng, lat, zoom, pitch, bearing) {
+      mapboxgl.accessToken = accessToken;
+      var container = document.getElementById(containerId);
+      if (!container) return;
+
+      nyotaMap = new mapboxgl.Map({
+        container: containerId,
+        style: style,
+        center: [lng, lat],
+        zoom: zoom,
+        pitch: pitch,
+        bearing: bearing,
+        minZoom: 15,
+        maxZoom: 19,
+        interactive: false,
+        attributionControl: false,
+      });
+
+      nyotaMap.on('load', function () {
+        console.log('[NYOTA MAP] Map load event fired');
+        // Flush any pending POI data
+        if (_pendingPoiGeojson) {
+          console.log('[NYOTA POI] Flushing pending POI data on map load');
+          var g = _pendingPoiGeojson;
+          _pendingPoiGeojson = null;
+          setTimeout(function() { setNyotaPois(g); }, 50);
+        }
+        // 3D buildings layer
+        var layers = nyotaMap.getStyle().layers;
+        var labelLayerId;
+        for (var i = 0; i < layers.length; i++) {
+          if (layers[i].type === 'symbol' && layers[i].layout['text-field']) {
+            labelLayerId = layers[i].id;
+            break;
+          }
+        }
+
+        if (!nyotaMap.getLayer('3d-buildings')) {
+          nyotaMap.addLayer({
+            'id': '3d-buildings',
+            'source': 'composite',
+            'source-layer': 'building',
+            'filter': ['==', 'extrude', 'true'],
+            'type': 'fill-extrusion',
+            'minzoom': 15,
+            'paint': {
+              'fill-extrusion-color': '#1a1a2e',
+              'fill-extrusion-height': ['get', 'height'],
+              'fill-extrusion-base': ['get', 'min_height'],
+              'fill-extrusion-opacity': 0.7
+            }
+          }, labelLayerId);
+        }
+
+        // Atmospheric fog
+        nyotaMap.setFog({
+          'color': 'rgb(20, 20, 35)',
+          'high-color': 'rgb(30, 20, 50)',
+          'horizon-blend': 0.08,
+          'space-color': 'rgb(10, 10, 20)',
+          'star-intensity': 0.3
+        });
+      });
+    }
+
+    function flyToNyota(lng, lat, bearing) {
+      if (!nyotaMap) return;
+      nyotaMap.easeTo({
+        center: [lng, lat],
+        bearing: bearing,
+        duration: 100,
+        easing: function(t) { return t; }
+      });
+    }
+
+    // Instant teleport for city switches (no animation, avoids minZoom issues)
+    function jumpToNyota(lng, lat, zoom, pitch, bearing) {
+      if (!nyotaMap) return;
+      nyotaMap.jumpTo({
+        center: [lng, lat],
+        zoom: zoom,
+        pitch: pitch,
+        bearing: bearing
+      });
+    }
+
+    function updateNyotaCamera(pitch, zoom) {
+      if (!nyotaMap) return;
+      nyotaMap.easeTo({
+        pitch: pitch,
+        zoom: zoom,
+        duration: 200,
+        easing: function(t) { return t; }
+      });
+    }
+
+    // ── POI layer management ──
+    // Category → color mapping (matches NyotaTheme.categoryColors)
+    var poiColors = {
+      'culture': '#E5A54B',
+      'nature': '#4BC58A',
+      'food': '#E5744B',
+      'scenic': '#4BA8E5',
+      'nightlife': '#AB4BE5',
+      'transport': '#4BD4E5'
+    };
+
+    // Animation state for interaction pulse
+    var poiPulseFrame = null;
+    var poiPulsePhase = 0;
+
+    // Queue: if POIs are set before map is ready, store and apply on load
+    var _pendingPoiGeojson = null;
+
+    function setNyotaPois(geojsonString) {
+      console.log('[NYOTA POI] setNyotaPois called, map exists:', !!nyotaMap);
+      if (!nyotaMap) {
+        console.warn('[NYOTA POI] Map not ready — queuing POI data');
+        _pendingPoiGeojson = geojsonString;
+        return;
+      }
+
+      var geojson;
+      try {
+        geojson = JSON.parse(geojsonString);
+        console.log('[NYOTA POI] Parsed GeoJSON — features:', geojson.features ? geojson.features.length : 0);
+      } catch(e) {
+        console.error('[NYOTA POI] JSON parse failed:', e);
+        return;
+      }
+
+      // Remove existing layers/source if present
+      clearNyotaPois();
+
+      // Wait for map style to be loaded
+      if (!nyotaMap.isStyleLoaded()) {
+        console.log('[NYOTA POI] Style not loaded yet — waiting for load event');
+        _pendingPoiGeojson = geojsonString;
+        nyotaMap.once('load', function() {
+          console.log('[NYOTA POI] Map load event fired — applying queued POIs');
+          if (_pendingPoiGeojson) {
+            var g = _pendingPoiGeojson;
+            _pendingPoiGeojson = null;
+            setNyotaPois(g);
+          }
+        });
+        return;
+      }
+      _pendingPoiGeojson = null;
+
+      console.log('[NYOTA POI] Adding source + layers. Style loaded:', nyotaMap.isStyleLoaded());
+
+      // Find the topmost layer ID in the style so we can position POI layers above it
+      var allLayers = nyotaMap.getStyle().layers;
+      var topLayerId = allLayers.length > 0 ? allLayers[allLayers.length - 1].id : undefined;
+      console.log('[NYOTA POI] Top layer in style:', topLayerId, '| Total layers:', allLayers.length);
+
+      try {
+      nyotaMap.addSource('nyota-pois', {
+        type: 'geojson',
+        data: geojson
+      });
+      console.log('[NYOTA POI] Source added successfully');
+      } catch(e) {
+        console.error('[NYOTA POI] Failed to add source:', e);
+        return;
+      }
+
+      try {
+      // Outer glow ring (only for in-range POIs)
+      nyotaMap.addLayer({
+        id: 'nyota-poi-glow',
+        type: 'circle',
+        source: 'nyota-pois',
+        filter: ['==', ['get', 'inRange'], true],
+        paint: {
+          'circle-radius': 22,
+          'circle-color': ['get', 'color'],
+          'circle-opacity': 0.15,
+          'circle-blur': 0.6
+        }
+      });
+
+      // Interaction pulse ring
+      nyotaMap.addLayer({
+        id: 'nyota-poi-pulse',
+        type: 'circle',
+        source: 'nyota-pois',
+        filter: ['==', ['get', 'inRange'], true],
+        paint: {
+          'circle-radius': 18,
+          'circle-color': 'transparent',
+          'circle-stroke-width': 2,
+          'circle-stroke-color': ['get', 'color'],
+          'circle-stroke-opacity': 0.5
+        }
+      });
+
+      // Main POI circle
+      nyotaMap.addLayer({
+        id: 'nyota-poi-circle',
+        type: 'circle',
+        source: 'nyota-pois',
+        paint: {
+          'circle-radius': [
+            'case',
+            ['==', ['get', 'inRange'], true], 16,
+            12
+          ],
+          'circle-color': ['get', 'color'],
+          'circle-opacity': 0.85,
+          'circle-stroke-width': 2.5,
+          'circle-stroke-color': '#ffffff',
+          'circle-stroke-opacity': 1.0
+        }
+      });
+
+      // POI icon text (emoji)
+      nyotaMap.addLayer({
+        id: 'nyota-poi-icon',
+        type: 'symbol',
+        source: 'nyota-pois',
+        layout: {
+          'text-field': ['get', 'icon'],
+          'text-size': 16,
+          'text-allow-overlap': true,
+          'text-ignore-placement': true
+        }
+      });
+
+      // POI name label
+      nyotaMap.addLayer({
+        id: 'nyota-poi-label',
+        type: 'symbol',
+        source: 'nyota-pois',
+        layout: {
+          'text-field': ['get', 'name'],
+          'text-size': [
+            'case',
+            ['==', ['get', 'inRange'], true], 12,
+            10
+          ],
+          'text-offset': [0, 1.8],
+          'text-anchor': 'top',
+          'text-allow-overlap': true,
+          'text-ignore-placement': true,
+          'text-font': ['DIN Pro Medium', 'Arial Unicode MS Regular']
+        },
+        paint: {
+          'text-color': [
+            'case',
+            ['==', ['get', 'inRange'], true],
+            ['get', 'color'],
+            'rgba(255,255,255,0.9)'
+          ],
+          'text-halo-color': 'rgba(0,0,0,0.85)',
+          'text-halo-width': 2
+        }
+      });
+
+      // ── Force POI layers to the very top of the layer stack ──
+      // Mapbox Standard-based styles can bury custom layers beneath built-in ones.
+      // Re-move each POI layer to the top in order.
+      ['nyota-poi-glow', 'nyota-poi-pulse', 'nyota-poi-circle', 'nyota-poi-icon', 'nyota-poi-label'].forEach(function(lid) {
+        try { nyotaMap.moveLayer(lid); } catch(e) {}  // moveLayer(id) with no beforeId → move to top
+      });
+
+      console.log('[NYOTA POI] All 5 layers added + moved to top of stack');
+      } catch(e) {
+        console.error('[NYOTA POI] Failed to add layers:', e);
+        // Log which layers exist so we can see how far we got
+        console.log('[NYOTA POI] Existing layers after error:', nyotaMap.getStyle().layers.map(function(l) { return l.id; }).filter(function(id) { return id.indexOf('nyota') >= 0; }));
+      }
+
+      // Start pulse animation
+      startPoiPulse();
+    }
+
+    function clearNyotaPois() {
+      console.log('[NYOTA POI] clearNyotaPois called');
+      if (!nyotaMap) return;
+      stopPoiPulse();
+      ['nyota-poi-label', 'nyota-poi-icon', 'nyota-poi-circle', 'nyota-poi-pulse', 'nyota-poi-glow'].forEach(function(id) {
+        if (nyotaMap.getLayer(id)) nyotaMap.removeLayer(id);
+      });
+      if (nyotaMap.getSource('nyota-pois')) nyotaMap.removeSource('nyota-pois');
+    }
+
+    function updateNyotaPois(geojsonString) {
+      if (!nyotaMap) return;
+      var src = nyotaMap.getSource('nyota-pois');
+      if (src) {
+        src.setData(JSON.parse(geojsonString));
+      } else {
+        console.warn('[NYOTA POI] updateNyotaPois — source not found, calling setNyotaPois instead');
+        setNyotaPois(geojsonString);
+      }
+    }
+
+    // Pulse animation for in-range POIs
+    function startPoiPulse() {
+      stopPoiPulse();
+      function tick() {
+        poiPulsePhase = (poiPulsePhase + 0.03) % (Math.PI * 2);
+        var pulseVal = (Math.sin(poiPulsePhase) + 1) / 2; // 0..1
+
+        if (nyotaMap && nyotaMap.getLayer('nyota-poi-pulse')) {
+          nyotaMap.setPaintProperty('nyota-poi-pulse', 'circle-radius', 16 + pulseVal * 8);
+          nyotaMap.setPaintProperty('nyota-poi-pulse', 'circle-stroke-opacity', 0.3 + pulseVal * 0.5);
+        }
+        if (nyotaMap && nyotaMap.getLayer('nyota-poi-glow')) {
+          nyotaMap.setPaintProperty('nyota-poi-glow', 'circle-radius', 20 + pulseVal * 6);
+          nyotaMap.setPaintProperty('nyota-poi-glow', 'circle-opacity', 0.1 + pulseVal * 0.12);
+        }
+        poiPulseFrame = requestAnimationFrame(tick);
+      }
+      poiPulseFrame = requestAnimationFrame(tick);
+    }
+
+    function stopPoiPulse() {
+      if (poiPulseFrame) {
+        cancelAnimationFrame(poiPulseFrame);
+        poiPulseFrame = null;
+      }
+    }
+  </script>
+</head>
+<body>
+  <!--
+    You can customize the "flutter_bootstrap.js" script.
+    This is useful to provide a custom configuration to the Flutter loader
+    or to give the user feedback during the initialization process.
+
+    For more details:
+    * https://docs.flutter.dev/platform-integration/web/initialization
+  -->
+  <script src="flutter_bootstrap.js" async></script>
+</body>
+</html>

@@ -1,0 +1,175 @@
+import 'dart:ui_web' as ui_web;
+import 'dart:js_interop';
+import 'package:flutter/material.dart';
+import 'package:web/web.dart' as web;
+import '../../../core/constants.dart';
+
+/// Embeds a real Mapbox GL JS map inside Flutter web using HtmlElementView.
+class MapboxWebView extends StatefulWidget {
+  final double latitude;
+  final double longitude;
+  final double bearing;
+  final double pitch;
+  final double zoom;
+  final String viewId;
+
+  /// When true, the next position update uses jumpTo (instant) instead
+  /// of easeTo (smooth pan). Set this for city-level teleportation.
+  final bool teleport;
+
+  const MapboxWebView({
+    super.key,
+    required this.latitude,
+    required this.longitude,
+    this.bearing = 0,
+    this.pitch = AppConstants.defaultPitch,
+    this.zoom = AppConstants.defaultZoom,
+    this.viewId = 'mapbox-map',
+    this.teleport = false,
+  });
+
+  @override
+  State<MapboxWebView> createState() => _MapboxWebViewState();
+}
+
+class _MapboxWebViewState extends State<MapboxWebView> {
+  bool _registered = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _registerView();
+  }
+
+  void _registerView() {
+    if (_registered) return;
+    _registered = true;
+
+    ui_web.platformViewRegistry.registerViewFactory(
+      widget.viewId,
+      (int viewId) {
+        final container = web.document.createElement('div') as web.HTMLDivElement;
+        container.id = 'mapbox-container-$viewId';
+        container.style
+          ..width = '100%'
+          ..height = '100%'
+          ..position = 'relative';
+
+        // Initialize Mapbox after the element is attached to DOM
+        Future.delayed(const Duration(milliseconds: 100), () {
+          _initMapbox(container.id);
+        });
+
+        return container;
+      },
+    );
+  }
+
+  void _initMapbox(String containerId) {
+    _jsInitMap(
+      containerId.toJS,
+      AppConstants.mapboxAccessToken.toJS,
+      AppConstants.mapboxStyleUrl.toJS,
+      widget.longitude.toJS,
+      widget.latitude.toJS,
+      widget.zoom.toJS,
+      widget.pitch.toJS,
+      widget.bearing.toJS,
+    );
+  }
+
+  @override
+  void didUpdateWidget(MapboxWebView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+
+    final posChanged = oldWidget.latitude != widget.latitude ||
+        oldWidget.longitude != widget.longitude ||
+        oldWidget.bearing != widget.bearing;
+
+    final cameraChanged = oldWidget.pitch != widget.pitch ||
+        oldWidget.zoom != widget.zoom;
+
+    // Teleport mode: instant jump (for city switches)
+    if (widget.teleport && posChanged) {
+      _jsJumpTo(
+        widget.longitude.toJS,
+        widget.latitude.toJS,
+        widget.zoom.toJS,
+        widget.pitch.toJS,
+        widget.bearing.toJS,
+      );
+      return; // jumpTo sets everything at once, no need for separate camera update
+    }
+
+    // Normal mode: smooth pan for joystick/keyboard movement
+    if (posChanged) {
+      _jsFlyTo(
+        widget.longitude.toJS,
+        widget.latitude.toJS,
+        widget.bearing.toJS,
+      );
+    }
+
+    if (cameraChanged) {
+      _jsUpdateCamera(
+        widget.pitch.toJS,
+        widget.zoom.toJS,
+      );
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return HtmlElementView(viewType: widget.viewId);
+  }
+}
+
+// ── JS interop ──
+
+@JS('initNyotaMap')
+external void _jsInitMap(
+  JSString containerId,
+  JSString accessToken,
+  JSString style,
+  JSNumber lng,
+  JSNumber lat,
+  JSNumber zoom,
+  JSNumber pitch,
+  JSNumber bearing,
+);
+
+@JS('flyToNyota')
+external void _jsFlyTo(
+  JSNumber lng,
+  JSNumber lat,
+  JSNumber bearing,
+);
+
+@JS('jumpToNyota')
+external void _jsJumpTo(
+  JSNumber lng,
+  JSNumber lat,
+  JSNumber zoom,
+  JSNumber pitch,
+  JSNumber bearing,
+);
+
+@JS('updateNyotaCamera')
+external void _jsUpdateCamera(
+  JSNumber pitch,
+  JSNumber zoom,
+);
+
+@JS('setNyotaPois')
+external void _jsSetPois(JSString geojsonString);
+
+@JS('clearNyotaPois')
+external void _jsClearPois();
+
+@JS('updateNyotaPois')
+external void _jsUpdatePois(JSString geojsonString);
+
+/// Public helper — call from map_screen to push POI data to the Mapbox map.
+void mapboxSetPois(String geojsonString) => _jsSetPois(geojsonString.toJS);
+void mapboxClearPois() => _jsClearPois();
+void mapboxUpdatePois(String geojsonString) => _jsUpdatePois(geojsonString.toJS);
