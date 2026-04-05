@@ -63,6 +63,11 @@ class _MapScreenState extends ConsumerState<MapScreen> {
   Timer? _keyboardMoveTimer;
   final FocusNode _focusNode = FocusNode();
 
+  // Live GPS tracking
+  StreamSubscription<Position>? _livePositionSub;
+  Timer? _livePollingTimer;
+  bool _liveTracking = false;
+
   // DEV generated POIs — created once, stay at fixed positions
   List<QuestLocation> _devPois = [];
 
@@ -87,6 +92,8 @@ class _MapScreenState extends ConsumerState<MapScreen> {
   @override
   void dispose() {
     _keyboardMoveTimer?.cancel();
+    _livePositionSub?.cancel();
+    _livePollingTimer?.cancel();
     _focusNode.dispose();
     super.dispose();
   }
@@ -100,6 +107,7 @@ class _MapScreenState extends ConsumerState<MapScreen> {
   }
 
   void _onJoystickMove(double dx, double dy) {
+    if (_liveTracking) return; // GPS controls position in live mode
     setState(() {
       _simLat += dy * _speedFactor;
       _simLng += dx * _speedFactor;
@@ -110,7 +118,7 @@ class _MapScreenState extends ConsumerState<MapScreen> {
   // ── Keyboard handling ──
 
   void _onKeyEvent(KeyEvent event) {
-    if (!_keyboardEnabled || !AppConstants.devMode) return;
+    if (!_keyboardEnabled || !AppConstants.devMode || _liveTracking) return;
 
     if (event is KeyDownEvent) {
       _pressedKeys.add(event.logicalKey);
@@ -270,6 +278,11 @@ class _MapScreenState extends ConsumerState<MapScreen> {
   // ── DEV controls callbacks ──
 
   void _onCityChanged(String city) {
+    // Stop live tracking when switching away from live
+    if (_liveTracking && city != 'live') {
+      _stopLiveTracking();
+    }
+
     setState(() {
       _currentCity = city;
       _introCity = city;
@@ -282,8 +295,9 @@ class _MapScreenState extends ConsumerState<MapScreen> {
         _simLat = AppConstants.chongqingLat;
         _simLng = AppConstants.chongqingLng;
       } else if (city == 'live') {
-        // Request real GPS regardless of dev mode
-        _requestLiveLocation();
+        // Start continuous GPS tracking
+        _startLiveTracking();
+        return; // _startLiveTracking handles teleport flag itself
       }
     });
     // Clear teleport flag after this frame so joystick movement
@@ -293,7 +307,14 @@ class _MapScreenState extends ConsumerState<MapScreen> {
     });
   }
 
-  Future<void> _requestLiveLocation() async {
+  /// Start continuous GPS tracking — updates player position in real time.
+  /// Uses both watchPosition stream AND polling as fallback, since the
+  /// browser's watchPosition can be unreliable on desktop (WiFi/IP geolocation
+  /// doesn't fire frequent updates like real GPS hardware does).
+  Future<void> _startLiveTracking() async {
+    // Cancel any existing tracking first
+    _stopLiveTracking();
+
     try {
       LocationPermission permission = await Geolocator.checkPermission();
       if (permission == LocationPermission.denied) {
@@ -301,28 +322,109 @@ class _MapScreenState extends ConsumerState<MapScreen> {
       }
       if (permission == LocationPermission.deniedForever ||
           permission == LocationPermission.denied) {
-        // Fall back to Shanghai if permission denied
+        debugPrint('[NYOTA] GPS permission denied — staying on static location');
+        if (mounted) {
+          setState(() {
+            _currentCity = 'shanghai';
+            _simLat = AppConstants.defaultLat;
+            _simLng = AppConstants.defaultLng;
+          });
+        }
         return;
       }
+
+      // Get initial position immediately so the map jumps to real location
       final pos = await Geolocator.getCurrentPosition(
         locationSettings: const LocationSettings(
           accuracy: LocationAccuracy.high,
         ),
       );
+      debugPrint('[NYOTA] Initial GPS position: ${pos.latitude}, ${pos.longitude}');
       if (mounted) {
         setState(() {
           _simLat = pos.latitude;
           _simLng = pos.longitude;
+          _liveTracking = true;
           _teleport = true;
         });
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (mounted) setState(() => _teleport = false);
         });
       }
+
+      // Strategy 1: watchPosition stream (works well on mobile, spotty on desktop)
+      const locationSettings = LocationSettings(
+        accuracy: LocationAccuracy.high,
+        distanceFilter: 0, // no filter on web — let all updates through
+      );
+      _livePositionSub = Geolocator.getPositionStream(
+        locationSettings: locationSettings,
+      ).listen(
+        (Position position) {
+          if (mounted && _liveTracking) {
+            debugPrint('[NYOTA] GPS stream update: ${position.latitude}, ${position.longitude}');
+            setState(() {
+              _simLat = position.latitude;
+              _simLng = position.longitude;
+            });
+            _checkProximity();
+          }
+        },
+        onError: (e) {
+          debugPrint('[NYOTA] GPS stream error: $e');
+        },
+      );
+
+      // Strategy 2: Polling fallback — re-fetch position every 3 seconds
+      // On desktop browsers, watchPosition may never fire again after the
+      // initial position. This ensures we still get updates.
+      _livePollingTimer = Timer.periodic(
+        const Duration(seconds: 3),
+        (_) => _pollLivePosition(),
+      );
+
+      debugPrint('[NYOTA] Live GPS tracking started (stream + polling)');
     } catch (e) {
-      // GPS unavailable — stay where we are
-      debugPrint('Live location error: $e');
+      debugPrint('[NYOTA] Live location error: $e');
     }
+  }
+
+  /// Poll current position — fallback for when watchPosition doesn't fire.
+  Future<void> _pollLivePosition() async {
+    if (!_liveTracking || !mounted) return;
+    try {
+      final pos = await Geolocator.getCurrentPosition(
+        locationSettings: const LocationSettings(
+          accuracy: LocationAccuracy.high,
+        ),
+      );
+      if (mounted && _liveTracking) {
+        // Only update if position actually changed (avoid unnecessary rebuilds)
+        if ((pos.latitude - _simLat).abs() > 0.000001 ||
+            (pos.longitude - _simLng).abs() > 0.000001) {
+          debugPrint('[NYOTA] GPS poll update: ${pos.latitude}, ${pos.longitude}');
+          setState(() {
+            _simLat = pos.latitude;
+            _simLng = pos.longitude;
+          });
+          _checkProximity();
+        }
+      }
+    } catch (e) {
+      debugPrint('[NYOTA] GPS poll error: $e');
+    }
+  }
+
+  /// Stop GPS tracking and clean up stream + polling timer.
+  void _stopLiveTracking() {
+    _livePositionSub?.cancel();
+    _livePositionSub = null;
+    _livePollingTimer?.cancel();
+    _livePollingTimer = null;
+    if (_liveTracking && mounted) {
+      setState(() => _liveTracking = false);
+    }
+    debugPrint('[NYOTA] Live GPS tracking stopped');
   }
 
   void _onResetView() {
@@ -531,8 +633,8 @@ class _MapScreenState extends ConsumerState<MapScreen> {
                     ),
                   ),
 
-                // ── Keyboard indicator ──
-                if (AppConstants.devMode && _keyboardEnabled && !_devSidebarOpen)
+                // ── Movement mode indicator ──
+                if (AppConstants.devMode && !_devSidebarOpen)
                   Positioned(
                     bottom: 40,
                     left: 16,
@@ -541,23 +643,34 @@ class _MapScreenState extends ConsumerState<MapScreen> {
                         padding: const EdgeInsets.symmetric(
                             horizontal: 8, vertical: 4),
                         decoration: BoxDecoration(
-                          color: Colors.black.withOpacity(0.4),
+                          color: _liveTracking
+                              ? Colors.green.withOpacity(0.15)
+                              : Colors.black.withOpacity(0.4),
                           borderRadius: BorderRadius.circular(6),
                           border: Border.all(
-                            color: Colors.white.withOpacity(0.08),
+                            color: _liveTracking
+                                ? Colors.green.withOpacity(0.3)
+                                : Colors.white.withOpacity(0.08),
                           ),
                         ),
                         child: Row(
                           mainAxisSize: MainAxisSize.min,
                           children: [
-                            Icon(Icons.keyboard,
-                                size: 12, color: Colors.white24),
+                            Icon(
+                              _liveTracking ? Icons.gps_fixed : Icons.keyboard,
+                              size: 12,
+                              color: _liveTracking
+                                  ? Colors.greenAccent
+                                  : Colors.white24,
+                            ),
                             const SizedBox(width: 4),
                             Text(
-                              'WASD',
+                              _liveTracking ? 'GPS LIVE' : 'WASD',
                               style: TextStyle(
                                 fontSize: 9,
-                                color: Colors.white24,
+                                color: _liveTracking
+                                    ? Colors.greenAccent
+                                    : Colors.white24,
                                 fontFamily: 'monospace',
                               ),
                             ),
