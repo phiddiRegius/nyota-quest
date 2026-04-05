@@ -4,8 +4,13 @@ import '../../../app/theme.dart';
 import '../../../core/constants.dart';
 import '../../../shared/models/quest_location.dart';
 
+/// Callback type for projecting geographic coords to screen pixels.
+/// Returns (x, y) screen position or null if projection unavailable.
+typedef MapProjection = ({double x, double y})? Function(double lng, double lat);
+
 /// Renders nearby quest locations as encounter nodes on the map canvas.
-/// Positions are calculated using Mercator math to match Mapbox's tiles.
+/// When [projectPoint] is provided (from Mapbox's map.project()), POIs
+/// stay pixel-perfect with map tiles. Falls back to manual Mercator math.
 class EncounterNodeList extends StatelessWidget {
   final List<QuestLocation> locations;
   final double userLat;
@@ -15,6 +20,9 @@ class EncounterNodeList extends StatelessWidget {
   final double zoom;
   final double pitch;
   final double interactionRadius;
+
+  /// Optional Mapbox projection function — eliminates drift when available.
+  final MapProjection? projectPoint;
 
   const EncounterNodeList({
     super.key,
@@ -26,6 +34,7 @@ class EncounterNodeList extends StatelessWidget {
     this.zoom = AppConstants.defaultZoom,
     this.pitch = AppConstants.defaultPitch,
     this.interactionRadius = 40.0,
+    this.projectPoint,
   });
 
   /// Pixels per degree of longitude at a given zoom level.
@@ -45,16 +54,26 @@ class EncounterNodeList extends StatelessWidget {
     final pxPerDegLng = _pixelsPerDegreeLng(zoom, userLat);
     final pxPerDegLat = _pixelsPerDegreeLat(zoom);
 
-    // Pitch compression factor
+    // Pitch compression factor (fallback math only)
     final pitchFactor = cos(pitch * pi / 180);
 
     return Stack(
       children: locations.map((loc) {
-        final dLng = loc.longitude - userLng;
-        final dLat = loc.latitude - userLat;
+        double screenX;
+        double screenY;
 
-        final screenX = size.width / 2 + dLng * pxPerDegLng;
-        final screenY = size.height / 2 - dLat * pxPerDegLat * pitchFactor;
+        // Try Mapbox's own projection first (pixel-perfect, no drift)
+        final projected = projectPoint?.call(loc.longitude, loc.latitude);
+        if (projected != null) {
+          screenX = projected.x;
+          screenY = projected.y;
+        } else {
+          // Fallback: manual Mercator approximation (drifts at pitch)
+          final dLng = loc.longitude - userLng;
+          final dLat = loc.latitude - userLat;
+          screenX = size.width / 2 + dLng * pxPerDegLng;
+          screenY = size.height / 2 - dLat * pxPerDegLat * pitchFactor;
+        }
 
         // Off-screen check
         if (screenX < -50 || screenX > size.width + 50 ||

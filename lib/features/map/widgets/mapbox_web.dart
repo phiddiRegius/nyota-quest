@@ -175,3 +175,43 @@ external void _jsUpdatePois(JSString geojsonString);
 void mapboxSetPois(String geojsonString) => _jsSetPois(geojsonString.toJS);
 void mapboxClearPois() => _jsClearPois();
 void mapboxUpdatePois(String geojsonString) => _jsUpdatePois(geojsonString.toJS);
+
+/// ── Attempt 6: Direct JS interop via extension types ──
+/// Access the global `nyotaMap` object directly and call `.project()`
+/// using dart:js_interop extension types. This avoids the global function
+/// lookup that crashed in Attempt 5 (stale index.html issue).
+
+/// Top-level getter for the global `nyotaMap` JS variable.
+/// Returns null if the map hasn't been initialized yet.
+@JS('nyotaMap')
+external JSObject? get _nyotaMapGlobal;
+
+/// Wrapper for the Mapbox `Point` returned by `map.project()`.
+extension type _MapboxPoint._(JSObject _) implements JSObject {
+  external double get x;
+  external double get y;
+}
+
+/// Wrapper for the Mapbox map instance stored as `window.nyotaMap`.
+extension type _MapboxMapRef._(JSObject _) implements JSObject {
+  external _MapboxPoint project(JSArray lngLat);
+}
+
+/// Projects a geographic coordinate to screen pixel position using
+/// Mapbox's internal projection engine. Returns (x, y) or null if map
+/// not ready. This accounts for Mercator, pitch, bearing, and zoom —
+/// pixel-perfect alignment with map tiles.
+({double x, double y})? mapboxProject(double lng, double lat) {
+  try {
+    final mapObj = _nyotaMapGlobal;
+    if (mapObj == null) return null;
+
+    final map = _MapboxMapRef._(mapObj);
+    final coords = <JSAny>[lng.toJS, lat.toJS].toJS;
+    final point = map.project(coords);
+    return (x: point.x, y: point.y);
+  } catch (e) {
+    // Map not ready or interop issue — caller should fall back to manual math
+    return null;
+  }
+}

@@ -685,6 +685,8 @@ class _MapCanvas extends StatelessWidget {
             ),
 
           // ── POI encounter nodes (Flutter overlay) ──
+          // Uses Mapbox's map.project() for pixel-perfect positioning
+          // when available (web), falls back to manual math elsewhere.
           if (fixedLocations.isNotEmpty)
             EncounterNodeList(
               locations: fixedLocations,
@@ -695,6 +697,7 @@ class _MapCanvas extends StatelessWidget {
               zoom: zoom,
               pitch: pitch,
               interactionRadius: interactionRadius,
+              projectPoint: kIsWeb ? mapboxProject : null,
             ),
 
           // User location marker (center of screen)

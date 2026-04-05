@@ -4,4 +4,6 @@
 void mapboxSetPois(String geojsonString) {}
 void mapboxClearPois() {}
 void mapboxUpdatePois(String geojsonString) {}
+
+/// Stub — always returns null on non-web, triggering fallback math.
 ({double x, double y})? mapboxProject(double lng, double lat) => null;

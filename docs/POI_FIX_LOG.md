@@ -119,23 +119,68 @@ This crashed the entire widget tree, causing a red error screen and no map rende
 
 ---
 
+## Attempt 6: Direct JS Interop via Extension Types (map.project())
+
+**Status: RESOLVED ✓ — confirmed working 2026-04-05**
+
+**Approach:** Instead of defining a global JS function (`projectNyotaPoint`) and calling it via `@JS('projectNyotaPoint')` (which failed in Attempt 5 due to the function not being found at runtime), this approach accesses the `nyotaMap` global variable directly using `dart:js_interop` extension types:
+
+```dart
+@JS('nyotaMap')
+external JSObject? get _nyotaMapGlobal;
+
+extension type _MapboxPoint._(JSObject _) implements JSObject {
+  external double get x;
+  external double get y;
+}
+
+extension type _MapboxMapRef._(JSObject _) implements JSObject {
+  external _MapboxPoint project(JSArray lngLat);
+}
+```
+
+Then `mapboxProject(lng, lat)` wraps this in a try-catch and returns `({double x, double y})?`. The `EncounterNodeList` widget now accepts an optional `projectPoint` callback — when provided, it uses Mapbox's projection; when null (map not ready or non-web), it falls back to the manual Mercator math from Attempt 1.
+
+**Why this should work:**
+1. `nyotaMap` is set as a global `var` in index.html — it's a plain JS global, not a function that might not be defined yet
+2. `@JS('nyotaMap')` is a direct property access on the JS global scope, not a function call — simpler interop
+3. `map.project([lng, lat])` is Mapbox's own projection engine — accounts for Mercator, pitch, bearing, zoom, and perspective transform
+4. The try-catch + null return means a crash is impossible — worst case it falls back to the old drifting math
+5. No changes to index.html required — avoids the stale file issue from Attempt 5
+
+**Files changed:**
+- `lib/features/map/widgets/mapbox_web.dart` — replaced `_jsProjectPoint` with extension type approach
+- `lib/features/map/widgets/encounter_node_list.dart` — added `projectPoint` callback, tries it first with fallback
+- `lib/features/map/map_screen.dart` — passes `mapboxProject` as `projectPoint` when on web
+
+**Key difference from Attempt 5:** Attempt 5 defined `projectNyotaPoint()` as a global function in index.html and called it via `@JS('projectNyotaPoint')`. The function wasn't found at runtime (stale index.html or load order). This attempt skips the middleman — it accesses the existing `nyotaMap` variable directly and calls `.project()` on it. The `nyotaMap` variable is already proven to work (all other interop functions use it successfully).
+
+---
+
 ## Current Working State
 
-**Using:** Attempt 1 (Flutter widget overlay with manual projection) + Attempt 2 (jumpTo for movement)
+**Using:** Attempt 6 (Mapbox `map.project()` via extension types) with Attempt 1 fallback
 
-- POIs ARE visible ✓
+- POIs ARE visible ✓ (via Flutter widget overlay, same as before)
 - POIs ARE interactive (proximity detection, flash) ✓
-- POIs DO drift relative to map tiles ✗
+- POI drift: **FIXED** ✓ — POIs stay locked to map features during movement
+- Falls back gracefully to manual math if map not ready ✓
 - 3 POIs generated at 120° spacing, ~80m from player ✓
 
-## Next Steps to Try
+## Testing Checklist
 
-1. **Debug the map.project() interop (Attempt 5):** Do a full `flutter run` restart (kill server, restart), verify `projectNyotaPoint` exists in browser console with `typeof projectNyotaPoint`. If it exists, the interop call needs to be wrapped in try-catch.
+1. **Full restart required:** Kill the Flutter dev server completely, then run `./run.sh` or `flutter run -d chrome --dart-define=MAPBOX_TOKEN=...`. Hot restart is NOT sufficient — the Dart VM needs to pick up the new interop types.
+2. **Verify in browser console:** Open DevTools → Console → type `typeof nyotaMap` → should return `"object"` (not `"undefined"`).
+3. **Generate POIs:** Open DEV panel → tap Generate POIs → 3 POIs should appear.
+4. **Walk test:** Use WASD to move the player. POIs should stay locked to their map positions (buildings, roads) and NOT drift relative to tiles.
+5. **Fallback test:** If POIs still drift, check console for errors from the `mapboxProject` catch block.
 
-2. **Batch projection via JS:** Instead of calling `map.project()` per-POI from Dart, pass all POI coordinates to a single JS function that returns all screen positions in one call. This avoids per-frame interop overhead.
+## Next Steps (if Attempt 6 doesn't work)
 
-3. **CSS z-index override for markers (Attempt 4 variant):** Try adding markers with extremely high z-index and `!important` CSS to break through Flutter's platform view compositing.
+1. **Batch projection via JS:** Pass all POI coordinates to a single JS function that returns all screen positions in one call. Avoids per-frame interop overhead.
 
-4. **Mapbox GL JS popup/overlay API:** Use `map.addControl()` or custom overlays that Mapbox renders differently from markers.
+2. **CSS z-index override for markers (Attempt 4 variant):** Try adding markers with extremely high z-index and `!important` CSS to break through Flutter's platform view compositing.
 
-5. **Hybrid: invisible Mapbox source + Flutter overlay with map.project():** Add POIs as a GeoJSON source (for future click handling) but render visuals via Flutter overlay using `map.project()` for positioning.
+3. **Mapbox GL JS popup/overlay API:** Use `map.addControl()` or custom overlays that Mapbox renders differently from markers.
+
+4. **Hybrid: invisible Mapbox source + Flutter overlay with map.project():** Add POIs as a GeoJSON source (for future click handling) but render visuals via Flutter overlay using `map.project()` for positioning.

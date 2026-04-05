@@ -135,6 +135,16 @@
       });
     }
 
+    // ── Projection helper ──
+    // Converts geographic coordinates to screen pixels using Mapbox's
+    // internal projection (accounts for Mercator, pitch, bearing, zoom).
+    // Returns [x, y] or null if map isn't ready.
+    function projectNyotaPoint(lng, lat) {
+      if (!nyotaMap) return null;
+      var p = nyotaMap.project([lng, lat]);
+      return [p.x, p.y];
+    }
+
     // ── POI Marker management (native mapboxgl.Marker approach) ──
     // Uses the same technique as the Lovable prototype: DOM elements
     // positioned by Mapbox's own projection engine via mapboxgl.Marker.
