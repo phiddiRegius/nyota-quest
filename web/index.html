@@ -59,11 +59,11 @@
 
       nyotaMap.on('load', function () {
         console.log('[NYOTA MAP] Map load event fired');
-        // Flush any pending POI data
-        if (_pendingPoiGeojson) {
-          console.log('[NYOTA POI] Flushing pending POI data on map load');
-          var g = _pendingPoiGeojson;
-          _pendingPoiGeojson = null;
+        // Flush any pending POI markers
+        if (window._pendingPois) {
+          console.log('[NYOTA POI] Flushing pending POIs on map load');
+          var g = window._pendingPois;
+          window._pendingPois = null;
           setTimeout(function() { setNyotaPois(g); }, 50);
         }
         // 3D buildings layer
@@ -135,8 +135,11 @@
       });
     }
 
-    // ── POI layer management ──
-    // Category → color mapping (matches NyotaTheme.categoryColors)
+    // ── POI Marker management (native mapboxgl.Marker approach) ──
+    // Uses the same technique as the Lovable prototype: DOM elements
+    // positioned by Mapbox's own projection engine via mapboxgl.Marker.
+    // This guarantees markers stay locked to their geographic coordinates.
+
     var poiColors = {
       'culture': '#E5A54B',
       'nature': '#4BC58A',
@@ -146,223 +149,146 @@
       'transport': '#4BD4E5'
     };
 
-    // Animation state for interaction pulse
-    var poiPulseFrame = null;
-    var poiPulsePhase = 0;
+    var poiIcons = {
+      'culture': '\u{1F3DB}',  // 🏛
+      'nature': '\u{1F33F}',   // 🌿
+      'food': '\u{1F35C}',     // 🍜
+      'scenic': '\u{1F3D4}',   // 🏔
+      'nightlife': '\u{1F319}',// 🌙
+      'transport': '\u{1F687}' // 🚇
+    };
 
-    // Queue: if POIs are set before map is ready, store and apply on load
-    var _pendingPoiGeojson = null;
+    // Store active markers: { id: { marker: mapboxgl.Marker, el: HTMLElement } }
+    var nyotaMarkers = {};
 
     function setNyotaPois(geojsonString) {
       console.log('[NYOTA POI] setNyotaPois called, map exists:', !!nyotaMap);
       if (!nyotaMap) {
-        console.warn('[NYOTA POI] Map not ready — queuing POI data');
-        _pendingPoiGeojson = geojsonString;
+        console.warn('[NYOTA POI] Map not ready — queuing');
+        window._pendingPois = geojsonString;
         return;
       }
 
       var geojson;
       try {
         geojson = JSON.parse(geojsonString);
-        console.log('[NYOTA POI] Parsed GeoJSON — features:', geojson.features ? geojson.features.length : 0);
+        console.log('[NYOTA POI] Parsed', geojson.features.length, 'features');
       } catch(e) {
-        console.error('[NYOTA POI] JSON parse failed:', e);
+        console.error('[NYOTA POI] JSON parse error:', e);
         return;
       }
 
-      // Remove existing layers/source if present
+      // Clear existing markers first
       clearNyotaPois();
 
-      // Wait for map style to be loaded
-      if (!nyotaMap.isStyleLoaded()) {
-        console.log('[NYOTA POI] Style not loaded yet — waiting for load event');
-        _pendingPoiGeojson = geojsonString;
-        nyotaMap.once('load', function() {
-          console.log('[NYOTA POI] Map load event fired — applying queued POIs');
-          if (_pendingPoiGeojson) {
-            var g = _pendingPoiGeojson;
-            _pendingPoiGeojson = null;
-            setNyotaPois(g);
-          }
-        });
-        return;
-      }
-      _pendingPoiGeojson = null;
+      geojson.features.forEach(function(feature) {
+        var props = feature.properties;
+        var coords = feature.geometry.coordinates; // [lng, lat]
+        var color = props.color || '#E5A54B';
+        var icon = props.icon || '📍';
+        var name = props.name || '';
+        var inRange = props.inRange || false;
+        var id = props.id;
 
-      console.log('[NYOTA POI] Adding source + layers. Style loaded:', nyotaMap.isStyleLoaded());
+        // ── Build marker DOM element ──
+        var container = document.createElement('div');
+        container.className = 'nyota-poi-marker';
+        container.setAttribute('data-poi-id', id);
+        container.style.cssText = 'display:flex;flex-direction:column;align-items:center;pointer-events:auto;cursor:pointer;';
 
-      // Find the topmost layer ID in the style so we can position POI layers above it
-      var allLayers = nyotaMap.getStyle().layers;
-      var topLayerId = allLayers.length > 0 ? allLayers[allLayers.length - 1].id : undefined;
-      console.log('[NYOTA POI] Top layer in style:', topLayerId, '| Total layers:', allLayers.length);
+        // Outer glow (only visible when in range)
+        var glow = document.createElement('div');
+        glow.className = 'poi-glow';
+        glow.style.cssText = 'position:absolute;width:48px;height:48px;border-radius:50%;top:50%;left:50%;transform:translate(-50%,-55%);pointer-events:none;opacity:' + (inRange ? '0.4' : '0') + ';background:radial-gradient(circle,' + color + ' 0%,transparent 70%);transition:opacity 0.3s;';
+        container.appendChild(glow);
 
-      try {
-      nyotaMap.addSource('nyota-pois', {
-        type: 'geojson',
-        data: geojson
-      });
-      console.log('[NYOTA POI] Source added successfully');
-      } catch(e) {
-        console.error('[NYOTA POI] Failed to add source:', e);
-        return;
-      }
+        // Main circle
+        var circle = document.createElement('div');
+        circle.className = 'poi-circle';
+        var size = inRange ? 40 : 32;
+        circle.style.cssText = 'width:' + size + 'px;height:' + size + 'px;border-radius:50%;display:flex;align-items:center;justify-content:center;border:2px solid ' + color + ';background:rgba(0,0,0,0.5);box-shadow:0 0 ' + (inRange ? '16' : '8') + 'px ' + color + '80;transition:all 0.3s;';
 
-      try {
-      // Outer glow ring (only for in-range POIs)
-      nyotaMap.addLayer({
-        id: 'nyota-poi-glow',
-        type: 'circle',
-        source: 'nyota-pois',
-        filter: ['==', ['get', 'inRange'], true],
-        paint: {
-          'circle-radius': 22,
-          'circle-color': ['get', 'color'],
-          'circle-opacity': 0.15,
-          'circle-blur': 0.6
-        }
-      });
+        // Icon
+        var iconEl = document.createElement('span');
+        iconEl.style.cssText = 'font-size:16px;line-height:1;';
+        iconEl.textContent = icon;
+        circle.appendChild(iconEl);
+        container.appendChild(circle);
 
-      // Interaction pulse ring
-      nyotaMap.addLayer({
-        id: 'nyota-poi-pulse',
-        type: 'circle',
-        source: 'nyota-pois',
-        filter: ['==', ['get', 'inRange'], true],
-        paint: {
-          'circle-radius': 18,
-          'circle-color': 'transparent',
-          'circle-stroke-width': 2,
-          'circle-stroke-color': ['get', 'color'],
-          'circle-stroke-opacity': 0.5
-        }
+        // Name label
+        var label = document.createElement('div');
+        label.className = 'poi-label';
+        label.style.cssText = 'margin-top:4px;padding:2px 6px;border-radius:6px;font-size:10px;font-weight:600;white-space:nowrap;color:' + (inRange ? color : 'rgba(255,255,255,0.8)') + ';background:' + (inRange ? 'rgba(0,0,0,0.7)' : 'rgba(0,0,0,0.5)') + ';border:1px solid ' + (inRange ? color + '50' : 'transparent') + ';transition:all 0.3s;text-shadow:0 1px 2px rgba(0,0,0,0.8);';
+        label.textContent = name;
+        container.appendChild(label);
+
+        // ── Create native Mapbox marker ──
+        var marker = new mapboxgl.Marker({
+          element: container,
+          anchor: 'center',
+        })
+          .setLngLat(coords)
+          .addTo(nyotaMap);
+
+        nyotaMarkers[id] = { marker: marker, el: container, inRange: inRange };
       });
 
-      // Main POI circle
-      nyotaMap.addLayer({
-        id: 'nyota-poi-circle',
-        type: 'circle',
-        source: 'nyota-pois',
-        paint: {
-          'circle-radius': [
-            'case',
-            ['==', ['get', 'inRange'], true], 16,
-            12
-          ],
-          'circle-color': ['get', 'color'],
-          'circle-opacity': 0.85,
-          'circle-stroke-width': 2.5,
-          'circle-stroke-color': '#ffffff',
-          'circle-stroke-opacity': 1.0
-        }
-      });
-
-      // POI icon text (emoji)
-      nyotaMap.addLayer({
-        id: 'nyota-poi-icon',
-        type: 'symbol',
-        source: 'nyota-pois',
-        layout: {
-          'text-field': ['get', 'icon'],
-          'text-size': 16,
-          'text-allow-overlap': true,
-          'text-ignore-placement': true
-        }
-      });
-
-      // POI name label
-      nyotaMap.addLayer({
-        id: 'nyota-poi-label',
-        type: 'symbol',
-        source: 'nyota-pois',
-        layout: {
-          'text-field': ['get', 'name'],
-          'text-size': [
-            'case',
-            ['==', ['get', 'inRange'], true], 12,
-            10
-          ],
-          'text-offset': [0, 1.8],
-          'text-anchor': 'top',
-          'text-allow-overlap': true,
-          'text-ignore-placement': true,
-          'text-font': ['DIN Pro Medium', 'Arial Unicode MS Regular']
-        },
-        paint: {
-          'text-color': [
-            'case',
-            ['==', ['get', 'inRange'], true],
-            ['get', 'color'],
-            'rgba(255,255,255,0.9)'
-          ],
-          'text-halo-color': 'rgba(0,0,0,0.85)',
-          'text-halo-width': 2
-        }
-      });
-
-      // ── Force POI layers to the very top of the layer stack ──
-      // Mapbox Standard-based styles can bury custom layers beneath built-in ones.
-      // Re-move each POI layer to the top in order.
-      ['nyota-poi-glow', 'nyota-poi-pulse', 'nyota-poi-circle', 'nyota-poi-icon', 'nyota-poi-label'].forEach(function(lid) {
-        try { nyotaMap.moveLayer(lid); } catch(e) {}  // moveLayer(id) with no beforeId → move to top
-      });
-
-      console.log('[NYOTA POI] All 5 layers added + moved to top of stack');
-      } catch(e) {
-        console.error('[NYOTA POI] Failed to add layers:', e);
-        // Log which layers exist so we can see how far we got
-        console.log('[NYOTA POI] Existing layers after error:', nyotaMap.getStyle().layers.map(function(l) { return l.id; }).filter(function(id) { return id.indexOf('nyota') >= 0; }));
-      }
-
-      // Start pulse animation
-      startPoiPulse();
+      console.log('[NYOTA POI] Created', Object.keys(nyotaMarkers).length, 'native markers');
     }
 
     function clearNyotaPois() {
-      console.log('[NYOTA POI] clearNyotaPois called');
-      if (!nyotaMap) return;
-      stopPoiPulse();
-      ['nyota-poi-label', 'nyota-poi-icon', 'nyota-poi-circle', 'nyota-poi-pulse', 'nyota-poi-glow'].forEach(function(id) {
-        if (nyotaMap.getLayer(id)) nyotaMap.removeLayer(id);
+      console.log('[NYOTA POI] Clearing markers:', Object.keys(nyotaMarkers).length);
+      Object.keys(nyotaMarkers).forEach(function(id) {
+        nyotaMarkers[id].marker.remove();
       });
-      if (nyotaMap.getSource('nyota-pois')) nyotaMap.removeSource('nyota-pois');
+      nyotaMarkers = {};
     }
 
     function updateNyotaPois(geojsonString) {
       if (!nyotaMap) return;
-      var src = nyotaMap.getSource('nyota-pois');
-      if (src) {
-        src.setData(JSON.parse(geojsonString));
-      } else {
-        console.warn('[NYOTA POI] updateNyotaPois — source not found, calling setNyotaPois instead');
+      // If no markers exist yet, create them
+      if (Object.keys(nyotaMarkers).length === 0) {
         setNyotaPois(geojsonString);
+        return;
       }
-    }
 
-    // Pulse animation for in-range POIs
-    function startPoiPulse() {
-      stopPoiPulse();
-      function tick() {
-        poiPulsePhase = (poiPulsePhase + 0.03) % (Math.PI * 2);
-        var pulseVal = (Math.sin(poiPulsePhase) + 1) / 2; // 0..1
+      var geojson;
+      try { geojson = JSON.parse(geojsonString); } catch(e) { return; }
 
-        if (nyotaMap && nyotaMap.getLayer('nyota-poi-pulse')) {
-          nyotaMap.setPaintProperty('nyota-poi-pulse', 'circle-radius', 16 + pulseVal * 8);
-          nyotaMap.setPaintProperty('nyota-poi-pulse', 'circle-stroke-opacity', 0.3 + pulseVal * 0.5);
+      // Update visual state of existing markers based on inRange
+      geojson.features.forEach(function(feature) {
+        var props = feature.properties;
+        var id = props.id;
+        var entry = nyotaMarkers[id];
+        if (!entry) return;
+
+        var inRange = props.inRange || false;
+        if (entry.inRange === inRange) return; // no change
+        entry.inRange = inRange;
+
+        var color = props.color || '#E5A54B';
+        var el = entry.el;
+
+        // Update glow
+        var glow = el.querySelector('.poi-glow');
+        if (glow) glow.style.opacity = inRange ? '0.4' : '0';
+
+        // Update circle size + shadow
+        var circle = el.querySelector('.poi-circle');
+        if (circle) {
+          circle.style.width = (inRange ? 40 : 32) + 'px';
+          circle.style.height = (inRange ? 40 : 32) + 'px';
+          circle.style.boxShadow = '0 0 ' + (inRange ? 16 : 8) + 'px ' + color + '80';
         }
-        if (nyotaMap && nyotaMap.getLayer('nyota-poi-glow')) {
-          nyotaMap.setPaintProperty('nyota-poi-glow', 'circle-radius', 20 + pulseVal * 6);
-          nyotaMap.setPaintProperty('nyota-poi-glow', 'circle-opacity', 0.1 + pulseVal * 0.12);
-        }
-        poiPulseFrame = requestAnimationFrame(tick);
-      }
-      poiPulseFrame = requestAnimationFrame(tick);
-    }
 
-    function stopPoiPulse() {
-      if (poiPulseFrame) {
-        cancelAnimationFrame(poiPulseFrame);
-        poiPulseFrame = null;
-      }
+        // Update label color
+        var label = el.querySelector('.poi-label');
+        if (label) {
+          label.style.color = inRange ? color : 'rgba(255,255,255,0.8)';
+          label.style.background = inRange ? 'rgba(0,0,0,0.7)' : 'rgba(0,0,0,0.5)';
+          label.style.borderColor = inRange ? color + '50' : 'transparent';
+        }
+      });
     }
   </script>
 </head>

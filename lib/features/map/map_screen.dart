@@ -112,9 +112,6 @@ class _MapScreenState extends ConsumerState<MapScreen> {
   void _onKeyEvent(KeyEvent event) {
     if (!_keyboardEnabled || !AppConstants.devMode) return;
 
-    // Don't capture keys when sidebar is open and a slider might need them
-    if (_devSidebarOpen) return;
-
     if (event is KeyDownEvent) {
       _pressedKeys.add(event.logicalKey);
       _startKeyboardMovement();
@@ -241,7 +238,7 @@ class _MapScreenState extends ConsumerState<MapScreen> {
       _nearestDistance = minDist;
     });
 
-    // Flutter overlay will re-render via setState above
+    // Flutter overlay re-renders via setState above
   }
 
   double _haversineMeters(double lat1, double lng1, double lat2, double lng2) {
@@ -350,7 +347,12 @@ class _MapScreenState extends ConsumerState<MapScreen> {
     final positionAsync = ref.watch(currentPositionProvider);
 
     return Scaffold(
-      body: KeyboardListener(
+      body: Listener(
+        onPointerDown: (_) {
+          // Re-grab keyboard focus after any tap (e.g. after using DEV sidebar)
+          if (!_focusNode.hasFocus) _focusNode.requestFocus();
+        },
+        child: KeyboardListener(
         focusNode: _focusNode,
         autofocus: true,
         onKeyEvent: _onKeyEvent,
@@ -620,7 +622,8 @@ class _MapScreenState extends ConsumerState<MapScreen> {
             );
           },
         ),
-      ),
+      ), // KeyboardListener
+      ), // Listener
     );
   }
 }
@@ -780,22 +783,17 @@ const _poiTemplates = [
   {'name': 'Ancient Teahouse',  'name_zh': '古茶馆',   'desc': 'A quiet teahouse where time moves slowly.',           'cats': ['culture', 'food'],     'score': 0.92},
   {'name': 'Night Market',      'name_zh': '夜市',     'desc': 'Street food and neon under the stars.',               'cats': ['food', 'nightlife'],   'score': 0.88},
   {'name': 'Hidden Garden',     'name_zh': '秘密花园',  'desc': 'A pocket of green tucked between towers.',            'cats': ['nature', 'scenic'],    'score': 0.85},
-  {'name': 'Rooftop Vista',     'name_zh': '天台观景',  'desc': 'The city unfolds beneath your feet.',                 'cats': ['scenic'],              'score': 0.90},
-  {'name': 'Street Art Alley',  'name_zh': '涂鸦巷',   'desc': 'Every wall tells a different story.',                 'cats': ['culture'],             'score': 0.80},
-  {'name': 'Old Bridge',        'name_zh': '古桥',     'desc': 'Centuries of footsteps worn into stone.',              'cats': ['culture', 'scenic'],   'score': 0.87},
-  {'name': 'Vinyl Bar',         'name_zh': '黑胶酒吧',  'desc': 'Jazz and whiskey in a basement you almost missed.',   'cats': ['nightlife', 'food'],   'score': 0.83},
-  {'name': 'Bamboo Trail',      'name_zh': '竹林小道',  'desc': 'Wind through the bamboo and lose the noise.',         'cats': ['nature'],              'score': 0.86},
 ];
 
 List<QuestLocation> _buildTestPois(double centerLat, double centerLng) {
-  final rng = Random(42);
   final results = <QuestLocation>[];
 
+  // Place 3 POIs at fixed angles (120° apart) at ~80m from center.
+  // This ensures even spacing and a clear walk-up test path.
   for (int i = 0; i < _poiTemplates.length; i++) {
     final t = _poiTemplates[i];
-    // Scatter 30-120m from center in random directions
-    final angle = rng.nextDouble() * 2 * pi;
-    final dist = 0.0003 + rng.nextDouble() * 0.0008; // ~30-120m
+    final angle = (i * 2 * pi / 3) + (pi / 6); // 30°, 150°, 270°
+    final dist = 0.0007; // ~80m
     final lat = centerLat + dist * sin(angle);
     final lng = centerLng + dist * cos(angle);
 

@@ -101,16 +101,18 @@ class _MapboxWebViewState extends State<MapboxWebView> {
       return; // jumpTo sets everything at once, no need for separate camera update
     }
 
-    // Normal mode: smooth pan for joystick/keyboard movement
+    // Joystick/keyboard movement: jumpTo (instant) to stay in sync with
+    // the Flutter POI overlay. easeTo's 100ms animation caused drift.
     if (posChanged) {
-      _jsFlyTo(
+      _jsJumpTo(
         widget.longitude.toJS,
         widget.latitude.toJS,
+        widget.zoom.toJS,
+        widget.pitch.toJS,
         widget.bearing.toJS,
       );
-    }
-
-    if (cameraChanged) {
+    } else if (cameraChanged) {
+      // Camera-only changes (pitch/zoom sliders): smooth is fine, no POI drift
       _jsUpdateCamera(
         widget.pitch.toJS,
         widget.zoom.toJS,
