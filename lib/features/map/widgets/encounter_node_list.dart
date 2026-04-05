@@ -5,9 +5,7 @@ import '../../../core/constants.dart';
 import '../../../shared/models/quest_location.dart';
 
 /// Renders nearby quest locations as encounter nodes on the map canvas.
-/// Each node scales and glows based on proximity to the user.
-/// Node positions are calculated to match Mapbox's zoom level so they
-/// align with the underlying map tiles.
+/// Positions are calculated using Mercator math to match Mapbox's tiles.
 class EncounterNodeList extends StatelessWidget {
   final List<QuestLocation> locations;
   final double userLat;
@@ -38,8 +36,6 @@ class EncounterNodeList extends StatelessWidget {
   }
 
   double _pixelsPerDegreeLat(double zoom) {
-    // For Mercator, lat scaling is approximately the same as lng at small
-    // offsets from center. Good enough for nodes within a few hundred meters.
     return 256 * pow(2, zoom) / 360;
   }
 
@@ -49,7 +45,7 @@ class EncounterNodeList extends StatelessWidget {
     final pxPerDegLng = _pixelsPerDegreeLng(zoom, userLat);
     final pxPerDegLat = _pixelsPerDegreeLat(zoom);
 
-    // Pitch compression — at 35° pitch the vertical axis compresses
+    // Pitch compression factor
     final pitchFactor = cos(pitch * pi / 180);
 
     return Stack(
